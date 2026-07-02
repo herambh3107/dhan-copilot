@@ -2,6 +2,6 @@ fastapi
 uvicorn[standard]
 httpx
 pandas
+yfinance
 python-dotenv
 fastmcp
-websockets

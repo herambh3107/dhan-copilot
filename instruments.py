@@ -5,7 +5,7 @@ On first run, downloads Dhan's scrip master CSV (~8 MB) and caches it locally
 as instruments_cache.csv. Subsequent runs use the cache (refreshed daily).
 
 Usage:
-    from instruments import get_security_id, NIFTY50_INSTRUMENTS
+    from instruments import get_instrument_info, NIFTY50_INSTRUMENTS
 """
 import csv
 import io
@@ -130,21 +130,6 @@ def load_instruments(force_refresh: bool = False) -> None:
     )
 
 
-def get_security_id(symbol: str) -> str | None:
-    """Return Dhan security_id for an NSE equity symbol, or None."""
-    info = _instrument_map.get(symbol.upper())
-    return info["security_id"] if info else None
-
-
 def get_instrument_info(symbol: str) -> dict | None:
     """Return full instrument info dict for a symbol, or None."""
     return _instrument_map.get(symbol.upper())
-
-
-def get_nifty50_security_ids() -> dict[str, list[int]]:
-    """
-    Return instruments dict ready for Dhan's market feed API.
-    {"NSE_EQ": [sec_id1, sec_id2, ...]}
-    """
-    ids = [int(i["security_id"]) for i in NIFTY50_INSTRUMENTS if i.get("security_id")]
-    return {"NSE_EQ": ids} if ids else {}

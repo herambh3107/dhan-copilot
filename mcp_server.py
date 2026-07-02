@@ -27,10 +27,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 from fastmcp import FastMCP
 from config import settings
 from dhan_client import dhan
+from yf_client import yf as market
 from instruments import (
     NIFTY50_INSTRUMENTS,
     get_instrument_info,
-    get_nifty50_security_ids,
     load_instruments,
 )
 from analysis import analyze
@@ -81,20 +81,32 @@ async def get_portfolio() -> str:
     positions = await dhan.get_positions()
     funds     = await dhan.get_funds()
 
-    # Enrich holdings with live price
+    # Enrich holdings with live price from Yahoo Finance
     if holdings:
-        ids  = [int(h["securityId"]) for h in holdings if h.get("securityId")]
-        live = await dhan.get_ohlc({"NSE_EQ": ids}) if ids else {}
-        nse  = live.get("NSE_EQ", {})
-        for h in holdings:
-            sid = str(h.get("securityId", ""))
-            lv  = nse.get(sid, {})
-            h["livePrice"] = lv.get("last_price") or h.get("lastTradedPrice")
-            avg = h.get("avgCostPrice") or h.get("averageBuyPrice") or 0
-            qty = h.get("totalQty") or h.get("quantity") or 0
-            lp  = h["livePrice"] or avg
-            h["unrealisedPnl"]    = round((lp - avg) * qty, 2)
-            h["unrealisedPnlPct"] = round((lp - avg) / avg * 100, 2) if avg else 0
+        today     = date.today()
+        from_date = (today - timedelta(days=7)).strftime("%Y-%m-%d")
+        to_date   = today.strftime("%Y-%m-%d")
+        sem = asyncio.Semaphore(6)
+
+        async def enrich(h):
+            async with sem:
+                sym = h.get("tradingSymbol", "")
+                avg = h.get("avgCostPrice") or h.get("averageBuyPrice") or 0
+                qty = h.get("totalQty") or h.get("quantity") or 0
+                lp  = avg  # fallback
+                if sym:
+                    try:
+                        candles = await market.get_historical_ohlcv(sym, from_date, to_date)
+                        closes  = candles.get("close", [])
+                        if closes:
+                            lp = closes[-1]
+                    except Exception:
+                        pass
+                h["livePrice"]        = lp
+                h["unrealisedPnl"]    = round((lp - avg) * qty, 2)
+                h["unrealisedPnlPct"] = round((lp - avg) / avg * 100, 2) if avg else 0
+
+        await asyncio.gather(*[enrich(h) for h in holdings])
 
     total_invested = sum(
         (h.get("avgCostPrice", 0) or 0) * (h.get("totalQty", 0) or 0)
@@ -149,24 +161,18 @@ async def analyze_stock(symbol: str) -> str:
     Always tell the user this is for informational purposes only and that
     they should confirm any trade in their dashboard.
     """
-    settings.validate()
-    info = get_instrument_info(symbol.upper())
-    if not info:
-        return (
-            f"Could not find '{symbol}' in the instrument list. "
-            "Try refreshing with load_market_data() or check the symbol spelling."
-        )
-
-    security_id = info["security_id"]
+    symbol      = symbol.upper()
+    info        = get_instrument_info(symbol)
+    security_id = info["security_id"] if info else ""
     today       = date.today()
     from_date   = (today - timedelta(days=400)).strftime("%Y-%m-%d")
     to_date     = today.strftime("%Y-%m-%d")
 
-    candles = await dhan.get_daily_candles(security_id, from_date, to_date)
-    if not candles or "close" not in candles:
+    candles = await market.get_historical_ohlcv(symbol, from_date, to_date)
+    if not candles.get("close"):
         return f"No historical data available for {symbol}."
 
-    report = analyze(symbol.upper(), security_id, candles)
+    report = analyze(symbol, security_id, candles)
     if report is None:
         return f"Insufficient data to analyse {symbol} (need ≥ 30 daily candles)."
 
@@ -179,31 +185,8 @@ async def get_nifty50_snapshot() -> str:
     Live OHLC snapshot for all 50 Nifty 50 stocks with day change %.
     Useful for a quick market overview or to find movers/laggards.
     """
-    settings.validate()
-    if not NIFTY50_INSTRUMENTS:
-        await asyncio.to_thread(load_instruments)
-
-    live = await dhan.get_ohlc(get_nifty50_security_ids())
-    nse  = live.get("NSE_EQ", {})
-
-    result = []
-    for inst in NIFTY50_INSTRUMENTS:
-        sid  = inst["security_id"]
-        lv   = nse.get(sid, {})
-        lp   = lv.get("last_price")
-        ohlc = lv.get("ohlc", {})
-        pc   = ohlc.get("close")
-        chgp = round((lp - pc) / pc * 100, 2) if lp and pc else None
-        result.append({
-            "symbol":     inst["symbol"],
-            "ltp":        lp,
-            "change_pct": chgp,
-            "open":       ohlc.get("open"),
-            "high":       ohlc.get("high"),
-            "low":        ohlc.get("low"),
-        })
-
-    result.sort(key=lambda x: x["change_pct"] or 0, reverse=True)
+    result = await market.get_nifty50_snapshot()
+    result.sort(key=lambda x: x.get("change_pct") or 0, reverse=True)
     return json.dumps(result, indent=2)
 
 
@@ -223,7 +206,6 @@ async def scan_nifty50(filter: str = "oversold") -> str:
 
     This may take 30–60 seconds as it fetches analysis for each stock.
     """
-    settings.validate()
     if not NIFTY50_INSTRUMENTS:
         await asyncio.to_thread(load_instruments)
 
@@ -235,7 +217,7 @@ async def scan_nifty50(filter: str = "oversold") -> str:
 
     async def check_one(inst: dict):
         try:
-            candles = await dhan.get_daily_candles(inst["security_id"], from_date, to_date)
+            candles = await market.get_historical_ohlcv(inst["symbol"], from_date, to_date)
             report  = analyze(inst["symbol"], inst["security_id"], candles)
             if report is None:
                 return

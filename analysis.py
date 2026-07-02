@@ -338,7 +338,7 @@ def analyze(symbol: str, security_id: str, candle_data: dict) -> AnalysisReport 
     Args:
         symbol:      NSE trading symbol, e.g. "RELIANCE"
         security_id: Dhan security ID, e.g. "2885"
-        candle_data: raw response from dhan_client.get_daily_candles()
+        candle_data: OHLCV dict {open, high, low, close, volume, timestamp}
 
     Returns:
         AnalysisReport dict, or None if data is insufficient.
@@ -421,7 +421,28 @@ def ohlcv_for_chart(candle_data: dict, limit: int = 180) -> list[dict]:
     v   = candle_data.get("volume", [])
 
     rows = [
-        {"x": int(t) * 1000, "o": op, "h": hi, "l": lo_, "c": cl, "v": vo}
+        {"x": _to_epoch_ms(t), "o": op, "h": hi, "l": lo_, "c": cl, "v": vo}
         for t, op, hi, lo_, cl, vo in zip(ts, o, h, lo, c, v)
     ]
     return rows[-limit:]
+
+
+def _to_epoch_ms(t) -> int:
+    """
+    Normalise a candle timestamp to epoch milliseconds.
+    Accepts: epoch seconds (int/float/numeric-string) or a date string
+    ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM:SS").
+    """
+    from datetime import datetime, timezone
+
+    if isinstance(t, (int, float)):
+        return int(t) * 1000
+    s = str(t).strip()
+    if s.isdigit():
+        return int(s) * 1000
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp()) * 1000
+        except ValueError:
+            continue
+    return 0

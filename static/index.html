@@ -996,28 +996,10 @@ function selectFromWatchlist(symbol, secId) {
   loadChart(secId, state.currentInterval);
 }
 
-// Update LTP from WebSocket
-function updateWatchlistLTP(ltpMap) {
-  document.querySelectorAll('.wl-item').forEach(el => {
-    const sym = el.querySelector('.wl-sym')?.textContent;
-    if (sym && ltpMap[sym] != null) {
-      const ltpEl = el.querySelector('.wl-ltp');
-      if (ltpEl) ltpEl.textContent = fmt(ltpMap[sym]);
-    }
-  });
-}
-
-// ── WebSocket ─────────────────────────────────────────────────────────────────
-function connectWS() {
-  if (!isMarketOpen()) return;   // no live feed outside market hours
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/live`);
-  ws.onmessage = e => {
-    const msg = JSON.parse(e.data);
-    if (msg.type === 'ltp') updateWatchlistLTP(msg.data);
-  };
-  ws.onclose = () => setTimeout(connectWS, 5000);
-  state.ws = ws;
+// ── Nifty 50 polling (replaces WebSocket — uses free historical data) ──────────
+// Polls /api/nifty50 every 5 minutes. Server caches data so requests are fast.
+function startNiftyPolling() {
+  setInterval(loadNifty50, 5 * 60 * 1000);
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -1026,7 +1008,7 @@ async function init() {
   setInterval(updateMarketBadge, 60000);
   await loadPortfolio();
   await loadNifty50();
-  connectWS();
+  startNiftyPolling();
 }
 
 init();

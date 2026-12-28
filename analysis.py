@@ -405,6 +405,19 @@ def analyze(symbol: str, security_id: str, candle_data: dict) -> AnalysisReport 
     )
 
 
+def to_weekly(candle_data: dict) -> dict:
+    """Combine daily candles (epoch-second timestamps) into Monday-based weekly candles."""
+    df = pd.DataFrame({
+        k: candle_data[k] for k in ("open", "high", "low", "close", "volume", "timestamp")
+    })
+    dates = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert("Asia/Kolkata")
+    weeks = df.groupby(dates.dt.tz_localize(None).dt.to_period("W-SUN")).agg(
+        open=("open", "first"), high=("high", "max"), low=("low", "min"),
+        close=("close", "last"), volume=("volume", "sum"), timestamp=("timestamp", "first"),
+    )
+    return {k: weeks[k].tolist() for k in weeks.columns}
+
+
 def ohlcv_for_chart(candle_data: dict, limit: int = 180) -> list[dict]:
     """
     Convert Dhan candle response to a list of OHLCV dicts suitable

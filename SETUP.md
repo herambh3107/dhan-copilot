@@ -29,6 +29,10 @@
 3. Click **Generate Access Token**
 4. Copy your **Client ID** and **Access Token**
 
+5. Subscribe to the **Data API** at [web.dhan.co](https://web.dhan.co) under
+   **Profile → Get Trading & Data APIs → Data APIs**. Quotes and charts need it.
+   Generate the access token after you subscribe.
+
 > The access token expires every 24 hours — regenerate and update `.env` each day.
 
 ---
@@ -109,7 +113,8 @@ Now Claude in your Cowork chat can call your live portfolio data directly.
 |------|---------|
 | `server.py` | FastAPI server — run this to start everything |
 | `mcp_server.py` | MCP tools for Claude in Cowork |
-| `dhan_client.py` | All Dhan API calls |
+| `dhan_client.py` | Dhan API client: portfolio and orders |
+| `market_data.py` | Quotes and candles from Dhan's Data API |
 | `instruments.py` | Nifty 50 symbol registry + scrip master |
 | `analysis.py` | Technical indicators + signal engine |
 | `config.py` | Reads from `.env` |
@@ -126,8 +131,11 @@ Now Claude in your Cowork chat can call your live portfolio data directly.
 **"No candle data returned"**
 → The stock may be suspended or the security ID is wrong. Try a different symbol.
 
-**Holdings show but no live prices**
-→ Market is closed. Prices show previous close. Live prices stream during 9:15 AM – 3:30 PM IST.
+**"Dhan's Data API is not active on this account"**
+→ Subscribe to the Data API (Step 1), then generate a new access token.
+
+**Prices do not move**
+→ Market is closed. The last traded price is shown. Prices refresh every 5 seconds during 9:15 AM – 3:30 PM IST.
 
 **MCP not showing in Cowork**
 → Make sure you used the full absolute path to `mcp_server.py` in the plugin settings.

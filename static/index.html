@@ -479,6 +479,11 @@ const fmtNum = (n, dec=2) => n == null ? '—' : Number(n).toFixed(dec);
 const pnlClass = v => v > 0 ? 'green' : v < 0 ? 'red' : 'muted';
 const pnlSign  = v => v > 0 ? '+' : '';
 
+async function errorText(res) {
+  const text = await res.text();
+  try { return JSON.parse(text).detail || text; } catch { return text; }
+}
+
 function isMarketOpen() {
   const now = new Date();
   const ist = new Date(now.toLocaleString('en-US', {timeZone:'Asia/Kolkata'}));
@@ -664,7 +669,8 @@ async function selectStock(symbol, secId) {
   // Reset co-pilot
   resetCopilot();
 
-  // Load chart
+  // Load price and chart
+  loadQuote();
   await loadChart(secId, state.currentInterval);
 }
 
@@ -677,35 +683,39 @@ async function switchInterval(interval, btn) {
 
 async function loadChart(secId, interval) {
   const container = document.getElementById('chart-container');
+  if (state.chart) { try { state.chart.destroy(); } catch {} state.chart = null; }
   container.innerHTML = '<div class="loader"><div class="spinner"></div>Loading chart...</div>';
 
   try {
-    let endpoint, chartData;
+    let chartData;
     if (interval === '1D') {
-      const res = await fetch(`/api/intraday/${secId}?interval=5`);
+      const res = await fetch(`/api/intraday/${secId}?interval=5&symbol=${encodeURIComponent(state.selectedSymbol)}`);
+      if (!res.ok) throw new Error(await errorText(res));
       chartData = await res.json();
     } else {
-      const res = await fetch(`/api/analyze/${secId}?symbol=${state.selectedSymbol}`);
-      if (!res.ok) throw new Error(await res.text());
+      const timeframe = interval === 'Weekly' ? 'weekly' : 'daily';
+      const res = await fetch(`/api/analyze/${secId}?symbol=${encodeURIComponent(state.selectedSymbol)}&timeframe=${timeframe}`);
+      if (!res.ok) throw new Error(await errorText(res));
       const data = await res.json();
       chartData = data.chart;
       // Update indicators bar from analysis
       updateIndicatorsBar(data.report);
     }
+    // Ignore a slow response for a stock or interval that is no longer selected
+    if (secId !== state.selectedSecId || interval !== state.currentInterval) return;
     renderChart(container, chartData, state.selectedSymbol);
   } catch(e) {
     container.innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><div class="empty-text">${e.message}</div></div>`;
   }
 }
 
+function toSeries(chartData) {
+  return chartData.map(d => ({ x: new Date(d.x), y: [d.o, d.h, d.l, d.c] }));
+}
+
 function renderChart(container, chartData, symbol) {
   container.innerHTML = '<div id="apex-chart" style="height:100%"></div>';
-  if (state.chart) { try { state.chart.destroy(); } catch {} }
-
-  const series = chartData.map(d => ({
-    x: new Date(d.x),
-    y: [d.o, d.h, d.l, d.c]
-  }));
+  const series = toSeries(chartData);
 
   const options = {
     chart: {
@@ -720,7 +730,7 @@ function renderChart(container, chartData, symbol) {
     series: [{ name: symbol, data: series }],
     xaxis: {
       type: 'datetime',
-      labels: { style: { colors: '#888aaa', fontSize: '11px' } },
+      labels: { datetimeUTC: false, style: { colors: '#888aaa', fontSize: '11px' } },
       axisBorder: { color: '#2a2a45' },
       axisTicks: { color: '#2a2a45' },
     },
@@ -740,28 +750,49 @@ function renderChart(container, chartData, symbol) {
     },
     tooltip: {
       theme: 'dark',
-      x: { format: 'dd MMM yyyy' },
+      x: { format: state.currentInterval === '1D' ? 'dd MMM HH:mm' : 'dd MMM yyyy' },
     },
   };
 
   state.chart = new ApexCharts(document.getElementById('apex-chart'), options);
   state.chart.render();
 
-  // Update price display from last candle
-  if (chartData.length) {
-    const last = chartData[chartData.length - 1];
-    const prev = chartData.length > 1 ? chartData[chartData.length - 2] : null;
-    document.getElementById('selected-price').textContent = fmt(last.c);
-    document.getElementById('selected-price').style.display = 'inline';
-    if (prev) {
-      const chg  = last.c - prev.c;
-      const chgp = (chg / prev.c) * 100;
-      const el = document.getElementById('selected-change');
-      el.textContent = `${pnlSign(chg)}${fmt(chg)} (${pnlSign(chgp)}${fmtNum(chgp)}%)`;
-      el.className = pnlClass(chg);
-      el.style.display = 'inline';
-    }
+}
+
+// ── Live price of the selected stock ──────────────────────────────────────────
+async function loadQuote() {
+  const secId = state.selectedSecId;
+  if (!secId) return;
+  const priceEl = document.getElementById('selected-price');
+  const chgEl   = document.getElementById('selected-change');
+  if (priceEl.dataset.secId !== secId) {   // never show the previous stock's price
+    priceEl.style.display = chgEl.style.display = 'none';
   }
+  try {
+    const res = await fetch(`/api/quote/${secId}`);
+    if (!res.ok) return;
+    const q = await res.json();
+    if (secId !== state.selectedSecId) return;
+    priceEl.dataset.secId = secId;
+    priceEl.textContent   = fmt(q.ltp);
+    priceEl.style.display = 'inline';
+    chgEl.textContent   = `${pnlSign(q.change)}${fmt(q.change)} (${pnlSign(q.change_pct)}${fmtNum(q.change_pct)}%)`;
+    chgEl.className     = pnlClass(q.change);
+    chgEl.style.display = 'inline';
+  } catch {}
+}
+
+// Adds new candles to an open 1D chart without resetting the zoom
+async function refreshIntraday() {
+  const secId = state.selectedSecId;
+  if (!secId || state.currentInterval !== '1D' || !state.chart) return;
+  try {
+    const res = await fetch(`/api/intraday/${secId}?interval=5&symbol=${encodeURIComponent(state.selectedSymbol)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (secId !== state.selectedSecId || state.currentInterval !== '1D') return;
+    state.chart.updateSeries([{ name: state.selectedSymbol, data: toSeries(data) }]);
+  } catch {}
 }
 
 function updateIndicatorsBar(report) {
@@ -815,8 +846,8 @@ async function analyzeSelected() {
     '<div class="loader"><div class="spinner"></div>Running analysis...</div>';
 
   try {
-    const res = await fetch(`/api/analyze/${state.selectedSecId}?symbol=${state.selectedSymbol}`);
-    if (!res.ok) throw new Error(await res.text());
+    const res = await fetch(`/api/analyze/${state.selectedSecId}?symbol=${encodeURIComponent(state.selectedSymbol)}`);
+    if (!res.ok) throw new Error(await errorText(res));
     const data = await res.json();
     const report = data.report;
     state.currentAnalysis = report;
@@ -962,7 +993,10 @@ async function confirmTrade() {
 async function loadNifty50() {
   try {
     const res  = await fetch('/api/nifty50');
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (!state.nifty50.length) document.getElementById('watchlist-inner').textContent = await errorText(res);
+      return;
+    }
     state.nifty50 = await res.json();
     renderWatchlist(state.nifty50);
   } catch {}
@@ -993,13 +1027,19 @@ function selectFromWatchlist(symbol, secId) {
   document.getElementById('analyze-btn').disabled = false;
   document.getElementById('analyze-btn').textContent = `Analyse ${symbol}`;
   resetCopilot();
+  loadQuote();
   loadChart(secId, state.currentInterval);
 }
 
-// ── Nifty 50 polling (replaces WebSocket — uses free historical data) ──────────
-// Polls /api/nifty50 every 5 minutes. Server caches data so requests are fast.
-function startNiftyPolling() {
-  setInterval(loadNifty50, 5 * 60 * 1000);
+// ── Live polling ──────────────────────────────────────────────────────────────
+// Every 5 seconds while the market is open, every minute otherwise.
+function startPricePolling() {
+  const tick = async () => {
+    await Promise.all([loadNifty50(), loadQuote()]);
+    setTimeout(tick, isMarketOpen() ? 5000 : 60000);
+  };
+  setTimeout(tick, 5000);
+  setInterval(() => { if (isMarketOpen()) refreshIntraday(); }, 60000);
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
@@ -1008,7 +1048,7 @@ async function init() {
   setInterval(updateMarketBadge, 60000);
   await loadPortfolio();
   await loadNifty50();
-  startNiftyPolling();
+  startPricePolling();
 }
 
 init();

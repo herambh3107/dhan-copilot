@@ -1,17 +1,15 @@
 """
 server.py — Dhan Co-pilot FastAPI backend
 
-Dhan  → portfolio, orders (requires your credentials)
-NSE   → all market data / historical candles (free, no subscription)
+Everything comes from Dhan: portfolio and orders from the free Trading APIs,
+quotes and candles from the paid Data API (see market_data.py).
 
 Run:  python server.py
 Dashboard: http://127.0.0.1:8000
 """
 import asyncio
 import logging
-import time
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
 from pathlib import Path
 
 import uvicorn
@@ -22,10 +20,9 @@ from pydantic import BaseModel
 
 from config import settings
 from dhan_client import dhan
-# Market data / historical candles come from Yahoo Finance (free, no subscription).
-from yf_client import yf as nse
+from market_data import INTRADAY_INTERVALS, MarketDataError, market
 from instruments import NIFTY50_INSTRUMENTS, load_instruments
-from analysis import analyze, ohlcv_for_chart
+from analysis import analyze, ohlcv_for_chart, to_weekly
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("server")
@@ -57,7 +54,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/api/portfolio")
 async def get_portfolio():
-    """Holdings + positions from Dhan, enriched with live prices from NSE."""
+    """Holdings + positions from Dhan, enriched with live prices."""
     try:
         holdings = await dhan.get_holdings()
     except Exception as e:
@@ -79,32 +76,21 @@ async def get_portfolio():
         logger.warning(f"Funds error: {e}")
         funds = {}
 
-    # Enrich holdings: fetch live price from NSE for each symbol
     if holdings:
-        today     = date.today()
-        from_date = (today - timedelta(days=7)).strftime("%Y-%m-%d")
-        to_date   = today.strftime("%Y-%m-%d")
-        sem = asyncio.Semaphore(6)
-
-        async def enrich(h):
-            async with sem:
-                sym = h.get("tradingSymbol", "")
-                avg = float(h.get("avgCostPrice") or 0)
-                qty = int(h.get("totalQty") or 0)
-                lp  = avg  # fallback
-                if sym:
-                    try:
-                        candles = await nse.get_historical_ohlcv(sym, from_date, to_date)
-                        closes  = candles.get("close", [])
-                        if closes:
-                            lp = float(closes[-1])
-                    except Exception as ex:
-                        logger.warning(f"NSE price for {sym}: {ex}")
-                h["livePrice"]        = lp
-                h["unrealisedPnl"]    = round((lp - avg) * qty, 2)
-                h["unrealisedPnlPct"] = round((lp - avg) / avg * 100, 2) if avg else 0
-
-        await asyncio.gather(*[enrich(h) for h in holdings])
+        try:
+            quotes = await market.get_quotes(
+                [h["securityId"] for h in holdings if str(h.get("securityId", "")).isdigit()]
+            )
+        except MarketDataError as e:
+            logger.warning(f"Holdings shown at average cost: {e}")
+            quotes = {}
+        for h in holdings:
+            avg = float(h.get("avgCostPrice") or 0)
+            qty = int(h.get("totalQty") or 0)
+            lp  = quotes.get(str(h.get("securityId")), {}).get("ltp", avg)
+            h["livePrice"]        = lp
+            h["unrealisedPnl"]    = round((lp - avg) * qty, 2)
+            h["unrealisedPnlPct"] = round((lp - avg) / avg * 100, 2) if avg else 0
 
     return {"holdings": holdings, "positions": positions, "funds": funds}
 
@@ -117,86 +103,83 @@ async def get_funds():
         raise HTTPException(502, f"Dhan API error: {e}")
 
 
-# ── Nifty 50 snapshot  (NSE — single call, free) ──────────────────────────────
-
-_nifty50_cache: dict = {"ts": 0.0, "data": []}
-NIFTY50_CACHE_TTL = 300  # 5 min
-
+# ── Quotes  (Dhan Data API) ───────────────────────────────────────────────────
 
 @app.get("/api/nifty50")
 async def get_nifty50():
-    """
-    Live Nifty 50 snapshot from NSE. One API call, free, no subscription.
-    Cached 5 minutes server-side.
-    """
-    global _nifty50_cache
-    if time.monotonic() - _nifty50_cache["ts"] < NIFTY50_CACHE_TTL and _nifty50_cache["data"]:
-        return _nifty50_cache["data"]
-
+    """Live watchlist prices, cached for MARKET_CACHE_TTL seconds."""
     try:
-        result = await nse.get_nifty50_snapshot()
-    except Exception as e:
-        raise HTTPException(502, f"NSE API error: {e}")
-
+        result = await market.get_nifty50_snapshot()
+    except MarketDataError as e:
+        raise HTTPException(502, str(e))
     if not result:
-        raise HTTPException(502, "NSE returned empty data")
-
-    _nifty50_cache["data"] = result
-    _nifty50_cache["ts"]   = time.monotonic()
+        raise HTTPException(502, "Dhan returned no prices")
     return result
 
 
-# ── Stock analysis  (NSE historical + pandas indicators) ──────────────────────
+@app.get("/api/quote/{security_id}")
+async def get_quote(security_id: str):
+    """Live price of one stock, cached for MARKET_CACHE_TTL seconds."""
+    if not security_id.isdigit():
+        raise HTTPException(400, "security_id must be a number")
+    try:
+        quote = (await market.get_quotes([security_id])).get(security_id)
+    except MarketDataError as e:
+        raise HTTPException(502, str(e))
+    if not quote:
+        raise HTTPException(404, "Dhan has no price for this stock")
+    return quote
+
+
+# ── Stock analysis  (daily candles + pandas indicators) ───────────────────────
+
+async def _security_id(security_id: str, symbol: str) -> str:
+    return security_id if security_id.isdigit() else await market.resolve_id(symbol)
+
 
 @app.get("/api/analyze/{security_id}")
-async def analyze_stock(security_id: str, symbol: str = ""):
+async def analyze_stock(security_id: str, symbol: str = "", timeframe: str = "daily"):
     """
-    Full technical analysis.
-    Pass ?symbol=RELIANCE — security_id kept for dashboard compatibility.
+    Full technical analysis, e.g. /api/analyze/2885?symbol=RELIANCE
+    timeframe ("daily" or "weekly") only changes the chart; indicators are always daily.
     """
     if not symbol:
-        raise HTTPException(400, "symbol query param required, e.g. /api/analyze/123?symbol=RELIANCE")
-
-    today     = date.today()
-    from_date = (today - timedelta(days=400)).strftime("%Y-%m-%d")
-    to_date   = today.strftime("%Y-%m-%d")
+        raise HTTPException(400, "symbol query param required, e.g. /api/analyze/2885?symbol=RELIANCE")
+    if timeframe not in ("daily", "weekly"):
+        raise HTTPException(400, "timeframe must be daily or weekly")
 
     try:
-        candles = await nse.get_historical_ohlcv(symbol, from_date, to_date)
-    except Exception as e:
-        raise HTTPException(502, f"NSE API error: {e}")
+        candles = await market.get_daily_candles(await _security_id(security_id, symbol))
+    except MarketDataError as e:
+        raise HTTPException(502, str(e))
 
     if not candles.get("close"):
-        raise HTTPException(404, f"No data from NSE for symbol '{symbol}'")
+        raise HTTPException(404, f"Dhan has no candles for '{symbol}'")
 
     report = analyze(symbol, security_id, candles)
     if report is None:
         raise HTTPException(422, "Insufficient data (need ≥ 30 candles)")
 
-    chart = ohlcv_for_chart(candles, limit=180)
+    chart = ohlcv_for_chart(to_weekly(candles) if timeframe == "weekly" else candles, limit=180)
     return {"report": report, "chart": chart}
 
 
-# ── Intraday chart  (NSE last trading day) ────────────────────────────────────
+# ── Intraday chart  (latest trading day) ──────────────────────────────────────
 
 @app.get("/api/intraday/{security_id}")
-async def intraday_chart(security_id: str, symbol: str = "", interval: str = "15"):
-    """Intraday candles via NSE. Pass ?symbol=RELIANCE"""
-    if not symbol:
-        raise HTTPException(400, "symbol query param required")
-
-    today     = date.today()
-    from_date = (today - timedelta(days=5)).strftime("%Y-%m-%d")
-    to_date   = today.strftime("%Y-%m-%d")
-
+async def intraday_chart(security_id: str, symbol: str = "", interval: str = "5"):
+    """Candles of the latest trading day, e.g. /api/intraday/2885?interval=5"""
+    if interval not in INTRADAY_INTERVALS:
+        raise HTTPException(400, f"interval must be one of {', '.join(INTRADAY_INTERVALS)}")
     try:
-        # NSE historical/cm/equity gives daily candles; for intraday we use the
-        # daily endpoint limited to last 5 days and return the most recent candles
-        candles = await nse.get_historical_ohlcv(symbol, from_date, to_date)
-    except Exception as e:
-        raise HTTPException(502, f"NSE API error: {e}")
-
-    return ohlcv_for_chart(candles, limit=10)
+        candles = await market.get_intraday_candles(
+            await _security_id(security_id, symbol), interval
+        )
+    except MarketDataError as e:
+        raise HTTPException(502, str(e))
+    if not candles["close"]:
+        raise HTTPException(404, "Dhan has no intraday candles for this stock")
+    return ohlcv_for_chart(candles, limit=400)
 
 
 # ── Orders  (Dhan) ────────────────────────────────────────────────────────────
@@ -225,6 +208,8 @@ class OrderRequest(BaseModel):
 @app.post("/api/orders")
 async def place_order(order: OrderRequest):
     """⚠️  Only called after user confirms in the dashboard modal."""
+    if not order.securityId.isdigit():
+        raise HTTPException(400, "Order not sent: this stock has no Dhan security ID.")
     payload = order.model_dump()
     payload["dhanClientId"] = settings.DHAN_CLIENT_ID
     try:

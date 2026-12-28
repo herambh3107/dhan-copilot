@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from fastmcp import FastMCP
 from config import settings
 from dhan_client import dhan
-from yf_client import yf as market
+from market_data import MarketDataError, market
 from instruments import (
     NIFTY50_INSTRUMENTS,
     get_instrument_info,
@@ -81,32 +81,22 @@ async def get_portfolio() -> str:
     positions = await dhan.get_positions()
     funds     = await dhan.get_funds()
 
-    # Enrich holdings with live price from Yahoo Finance
+    price_note = None
     if holdings:
-        today     = date.today()
-        from_date = (today - timedelta(days=7)).strftime("%Y-%m-%d")
-        to_date   = today.strftime("%Y-%m-%d")
-        sem = asyncio.Semaphore(6)
-
-        async def enrich(h):
-            async with sem:
-                sym = h.get("tradingSymbol", "")
-                avg = h.get("avgCostPrice") or h.get("averageBuyPrice") or 0
-                qty = h.get("totalQty") or h.get("quantity") or 0
-                lp  = avg  # fallback
-                if sym:
-                    try:
-                        candles = await market.get_historical_ohlcv(sym, from_date, to_date)
-                        closes  = candles.get("close", [])
-                        if closes:
-                            lp = closes[-1]
-                    except Exception:
-                        pass
-                h["livePrice"]        = lp
-                h["unrealisedPnl"]    = round((lp - avg) * qty, 2)
-                h["unrealisedPnlPct"] = round((lp - avg) / avg * 100, 2) if avg else 0
-
-        await asyncio.gather(*[enrich(h) for h in holdings])
+        try:
+            quotes = await market.get_quotes(
+                [h["securityId"] for h in holdings if str(h.get("securityId", "")).isdigit()]
+            )
+        except MarketDataError as e:
+            price_note = f"Live prices unavailable, holdings valued at average cost: {e}"
+            quotes = {}
+        for h in holdings:
+            avg = h.get("avgCostPrice") or 0
+            qty = h.get("totalQty") or 0
+            lp  = quotes.get(str(h.get("securityId")), {}).get("ltp", avg)
+            h["livePrice"]        = lp
+            h["unrealisedPnl"]    = round((lp - avg) * qty, 2)
+            h["unrealisedPnlPct"] = round((lp - avg) / avg * 100, 2) if avg else 0
 
     total_invested = sum(
         (h.get("avgCostPrice", 0) or 0) * (h.get("totalQty", 0) or 0)
@@ -126,6 +116,7 @@ async def get_portfolio() -> str:
             "total_pnl":        total_pnl,
             "total_pnl_pct":    total_pnl_pct,
             "available_margin": funds,
+            "price_note":       price_note,
         },
         "holdings":  holdings,
         "positions": positions,
@@ -162,13 +153,11 @@ async def analyze_stock(symbol: str) -> str:
     they should confirm any trade in their dashboard.
     """
     symbol      = symbol.upper()
-    info        = get_instrument_info(symbol)
-    security_id = info["security_id"] if info else ""
-    today       = date.today()
-    from_date   = (today - timedelta(days=400)).strftime("%Y-%m-%d")
-    to_date     = today.strftime("%Y-%m-%d")
-
-    candles = await market.get_historical_ohlcv(symbol, from_date, to_date)
+    try:
+        security_id = await market.resolve_id(symbol)
+        candles     = await market.get_daily_candles(security_id)
+    except MarketDataError as e:
+        return str(e)
     if not candles.get("close"):
         return f"No historical data available for {symbol}."
 
@@ -185,7 +174,10 @@ async def get_nifty50_snapshot() -> str:
     Live OHLC snapshot for all 50 Nifty 50 stocks with day change %.
     Useful for a quick market overview or to find movers/laggards.
     """
-    result = await market.get_nifty50_snapshot()
+    try:
+        result = await market.get_nifty50_snapshot()
+    except MarketDataError as e:
+        return str(e)
     result.sort(key=lambda x: x.get("change_pct") or 0, reverse=True)
     return json.dumps(result, indent=2)
 
@@ -209,15 +201,20 @@ async def scan_nifty50(filter: str = "oversold") -> str:
     if not NIFTY50_INSTRUMENTS:
         await asyncio.to_thread(load_instruments)
 
-    today     = date.today()
-    from_date = (today - timedelta(days=400)).strftime("%Y-%m-%d")
-    to_date   = today.strftime("%Y-%m-%d")
+    # One quote request for all stocks. Also fails early with a clear reason.
+    try:
+        quotes = {q["security_id"]: q for q in await market.get_nifty50_snapshot()}
+    except MarketDataError as e:
+        return str(e)
 
     matches = []
+    skipped = []
 
     async def check_one(inst: dict):
         try:
-            candles = await market.get_historical_ohlcv(inst["symbol"], from_date, to_date)
+            candles = await market.get_daily_candles(
+                inst["security_id"], quote=quotes.get(inst["security_id"])
+            )
             report  = analyze(inst["symbol"], inst["security_id"], candles)
             if report is None:
                 return
@@ -250,15 +247,14 @@ async def scan_nifty50(filter: str = "oversold") -> str:
                     "vol_ratio": ind.get("vol_ratio"),
                 })
         except Exception:
-            pass  # Skip stocks where data is unavailable
+            skipped.append(inst["symbol"])  # data unavailable
 
-    # Run concurrently but throttle to avoid rate limits
+    # market_data.py keeps these within Dhan's rate limits
     sem = asyncio.Semaphore(5)
 
     async def throttled(inst):
         async with sem:
             await check_one(inst)
-            await asyncio.sleep(0.3)  # ~3 calls/sec across 5 workers
 
     await asyncio.gather(*[throttled(i) for i in NIFTY50_INSTRUMENTS])
 
@@ -266,6 +262,7 @@ async def scan_nifty50(filter: str = "oversold") -> str:
         "filter": filter,
         "count":  len(matches),
         "stocks": matches,
+        "skipped": skipped,
     }, indent=2)
 
 

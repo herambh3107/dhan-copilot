@@ -1,10 +1,10 @@
 """
-dhan_client.py — Async wrapper for Dhan API v2 (Trading APIs only)
-Docs: https://dhanhq.co/docs/v2/
+dhan_client.py — Async wrapper for Dhan API v2 
+Docs: https://docs.dhanhq.co/api/v2
 
-Market data (quotes, candles, live feed) comes from Yahoo Finance via yf_client —
-Dhan's market-data endpoints require a paid subscription. This client only wraps
-the free Trading APIs: holdings, positions, funds, orders, and trade history.
+Wraps the free Trading APIs: holdings, positions, funds, orders, and trade history.
+Quotes and candles use Dhan's paid Data API and go through market_data.py, which
+adds rate limits, caching and readable errors on top of post_data().
 
 All methods raise httpx.HTTPStatusError on API errors.
 Callers should catch and handle accordingly.
@@ -18,7 +18,7 @@ BASE_URL = "https://api.dhan.co/v2"
 
 class DhanClient:
     """
-    Thin async client for Dhan's Trading APIs.
+    Thin async client for Dhan's APIs.
     Instantiate once and reuse — it manages its own httpx.AsyncClient per call.
     """
 
@@ -51,6 +51,13 @@ class DhanClient:
         payload = {**body, "dhanClientId": settings.DHAN_CLIENT_ID}
         async with httpx.AsyncClient(timeout=15) as client:
             r = await client.post(f"{BASE_URL}{path}", headers=self._headers, json=payload)
+            r.raise_for_status()
+            return r.json()
+
+    async def post_data(self, path: str, body: dict) -> dict:
+        """POST to a read-only Data API endpoint. Use market_data.py instead of calling this."""
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post(f"{BASE_URL}{path}", headers=self._headers, json=body)
             r.raise_for_status()
             return r.json()
 

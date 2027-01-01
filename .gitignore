@@ -30,3 +30,7 @@ Thumbs.db
 
 # ── Logs ─────────────────────────────────────────────────────────────────────
 *.log
+
+# ── Trading records (private, and this repository is public) ─────────────────
+*.db
+*.db-journal
